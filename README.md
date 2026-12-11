@@ -1,86 +1,121 @@
-# All In kit
+# All In: Lowball Hold'em Poker Bot
 
-Everything you need to build and test a bot for All In, Friday 11 December 2026 at Central Tech, Liverpool.
+A poker bot built for **All In** (Kernl Digital, Liverpool, December 2026), a 6-max No-Limit Lowball Hold'em tournament where teams have 90 minutes after the twist is revealed to build and submit a bot under strict runtime and size limits.
 
-The full game rules, with every limit and the margin to leave under it, are in [RULES.md](RULES.md). If you build with a coding agent, point it there first.
+The tournament engine in `src/allin/` is from Kernl Digital's `all-in-kit`. The final submitted bot lives in `bot/`.
 
-## Set up (do this before the night)
+## The Game and Constraints
 
-1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh` on macOS or Linux, or `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` on Windows. uv fetches Python 3.11 or later for you if you don't have it.
-2. Get the kit:
+- **Variant**: Lowball No-Limit Texas Hold'em. The deal, blinds, and betting match standard Hold'em, but the lowest 5-card hand out of 7 wins at showdown. Aces are low (`A-2-3-4-5` is the best possible hand), straights and flushes do not count, and any pair is worse than any unpaired hand.
+- **Format**: 6 bots per table, 2,000 starting chips, no antes, blinds rising every 25 hands from 10/20 up to 200/400, 200-hand cap. Points are awarded by finishing place: `40, 25, 15, 10, 6, 4` (with remaining stacks at hand 200 split by Malmuth-Harville ICM). Full rules are in [docs/RULES.md](docs/RULES.md).
+- **Hard Limits**:
+  - 1 ms CPU time per decision (target under 0.5 ms).
+  - 1 second startup time per table.
+  - 4 MB max unzipped upload size.
+  - Only the Python standard library, `numpy`, and `allin.bot` / `allin.cards` / `allin.house`.
 
-   ```sh
-   git clone https://github.com/KernlDigital/all-in-kit
-   cd all-in-kit
-   ```
+## Repository Structure
 
-3. Play the starter bot against the house bots:
-
-   ```sh
-   uv run allin play examples/starter_bot.py
-   ```
-
-If you see a table of points, you're ready.
-
-## Write a bot
-
-Copy `examples/starter_bot.py` to a file of your own, such as `my_bot.py`, to start. Don't edit or commit the kit's files, so `git pull` works on the night. A bot is one class with an `act(state)` method that returns an action. Everything it can see and do is listed at the top of the starter. `allin.cards` has helpers for hand strength.
-
-Test it:
-
-```sh
-uv run allin play my_bot.py                                         # 100 tables against the house bots
-uv run allin play my_bot.py --against tag,examples/starter_bot.py   # pick the opponents
-uv run allin play my_bot.py --show 1                                # print every hand of table 1
+```text
+.
+├── bot/                       # Final competition bot
+│   ├── bot.py                 # Main bot: table lookups, opponent tracking, river logic, MLP inference
+│   ├── data/
+│   │   ├── tables.npz         # Precomputed exact lowball equity tables (1.75 MB)
+│   │   ├── params.json        # Tuned base strategy parameters
+│   │   └── nn.npz             # Trained 308-weight residual MLP
+│   └── training/
+│       ├── gen_tables.py      # Offline generator for bot/data/tables.npz
+│       ├── sim.py             # Fast local 6-max lowball simulator
+│       ├── train_nn.py        # Antithetic ES trainer from zero initialization
+│       └── polish_nn.py       # Low learning-rate fine-tuning script
+├── src/allin/                 # Tournament engine (Kernl Digital all-in-kit)
+├── examples/                  # Starter bot from the kit
+├── docs/
+│   └── RULES.md               # Official tournament rules
+├── archive/                   # Earlier iterations and submission zips
+│   ├── bots/                  # Previous prototypes (Hold'em and early Lowball versions)
+│   └── zips/                  # Submission snapshots
+├── pyproject.toml
+├── uv.lock
+└── README.md
 ```
 
-The house bots are `tag` (tight-aggressive), `caller` (calls everything) and `random`.
+## How the Bot Works
 
-## The game
+The bot (`bot/bot.py`) combines four components: exact precomputed equity tables, live per-seat opponent modeling, lowball-specific river rules, and a small residual neural network trained via self-play.
 
-- No-limit Texas hold'em, 6 bots to a table, 2,000 chips each.
-- Blinds start at 10/20 and go up every 25 hands: 15/30, 25/50, 50/100, 75/150, 100/200, 150/300, then 200/400.
-- A table ends when one bot has every chip, or after 200 hands.
-- Points go by finishing place: 40, 25, 15, 10, 6 and 4. Bots still in at hand 200 share the places left by ICM on their stacks.
-- Your standing is your average points per table, over many tables. Ties go to the team with more 1st places, then more 2nd places.
+### 1. Exact Precomputed Equity Tables (`bot/data/tables.npz`)
 
-## How your bot runs on the night
+Because straights and flushes do not count in lowball, suits are completely irrelevant. Every hand and board depends only on the multiset of card ranks (`A` through `K`, 13 ranks):
 
-- Each decision gets 1ms of the server's computing time. A slower one folds, or checks when that's free.
-- Your bot gets 1 second to start at each table. Build big tables beforehand and ship them as files next to your bot.
-- It can import the standard library, `numpy`, and the kit's `allin.bot`, `allin.cards` and `allin.house`, nothing else.
-- It has 256MB of memory. It can't reach the network, start processes or write files.
-- If it crashes, it restarts for the next hand with its memory gone. Three crashes and it folds for the rest of that table.
+- Two hole cards collapse to **91** distinct rank pairs (instead of 1,326).
+- Flop, turn, and river boards collapse to **455**, **1,820**, and **6,188** distinct rank multisets.
 
-`allin play` holds your bot to the same 1ms on your machine, timed by the clock, so a few timeouts on a busy laptop are normal. The server times computing only, but may be slower, and reading the game state uses some of your 1ms, so aim to spend under 0.5ms deciding.
+This makes it possible to precompute exact equities offline in ~25 seconds and ship them in a 1.75 MB `.npz` file:
 
-A reply that isn't legal is fixed where it can be: a raise outside the allowed range is moved into it, a raise when raising isn't allowed becomes a call, and folding when checking is free becomes a check. Checking facing a bet, or returning anything but an `Action`, folds (or checks when that's free).
+- `S`: exact 7-card lowball hand rank for every `(river_board, hole_class)` pair (`6,188 x 91`, `uint16`).
+- `VR`: exact preflop equity of each of the 91 hole classes against 12 top-`q` opponent ranges (`91 x 12`).
+- `E3` and `E4`: exact flop and turn showdown equities against three reference ranges (`100%`, `45%`, `18%`), quantized to `uint8`.
+- `pct`: exact preflop percentile ranking of each hole class.
 
-## Submitting
+At runtime, preflop, flop, and turn equities are O(1) table lookups with zero Monte Carlo noise. On the river, `river_equity()` computes exact win, tie, and loss probabilities against a narrowed opponent range using `S` and card removal.
 
-Uploads open when we release the twist, at about 4:30pm after the welcome talk, and we email you your private link then. Name your bot there. Upload a `.py`, or a zip with `bot.py` at the top, up to 4MB unzipped. Uploads close 90 minutes after they open, and your page counts down. **Use again** on an earlier upload makes it your newest.
+### 2. Live Opponent Tracking
 
-Each upload is checked before it plays: a scan of its code for imports and calls the server blocks, a start, five tricky turns (when it can't raise, when calling puts it all in, a free check as the big blind, heads-up, and the top blind level), then 60 test hands against the house bots, each from full 2,000 stacks. It fails on a crash, a reply that isn't an `Action`, or timeouts on more than 1 move in 10. Your page shows each stage as it runs, and the traceback if it fails.
+Each table runs in a persistent process across up to 200 hands. The bot incrementally parses `state.history` to maintain Bayesian-smoothed per-seat statistics:
 
-Your newest upload that passes plays practice tables against the other teams until the deadline. It's ranked on the board after 12 tables, so a new upload starts again from zero. Your page shows its tables and hands. The public board freezes 30 minutes before the deadline. Practice doesn't count towards the main event or the final.
+- `vpip`: how often the opponent voluntarily enters the pot preflop.
+- `pfr`: preflop raise frequency.
+- `aggr`: postflop aggression ratio.
+- `fold_to_bet`: how often the opponent folds when facing a postflop bet.
+- `opp_checked`: whether an opponent has already checked on the current hand (indicating a capped range).
 
-## The main event and the final
+These stats dynamically adjust opening widths, estimated opponent calling and raising ranges, postflop bet discounts, and bluff frequencies.
 
-At the deadline your newest upload that passed is locked in, and the server plays about 10,000 games. Every team plays the main event, and its top 12 play the final. The final decides 1st to 12th, and the main event decides the rest. Prizes are £320, £128 and £64.
+### 3. Lowball-Specific River Exploits
 
-## The twist: lowball
+- **Board-Lock and Nut Freeroll**: In Lowball Hold'em, when the board itself contains a very low hand (such as `A-2-3-4-5`), everyone plays the board and splits the pot. Naive bots that check `equity > pot_odds + margin` will fold `equity = 0.50` to a pot-sized bet, and some bots explicitly fold whenever they play the board. Whenever our exact river calculation shows `lose_p == 0` (we cannot lose), the bot never folds and overbets or shoves to freeroll against opponents that fold the board.
+- **Near-Zero Loss Protection**: When `lose_p < 0.05` on the river, the bot always calls rather than folding a near-guaranteed split or win.
+- **Lowball Blockers and Capped Ranges**: River bluffs are weighted higher when we hold low cards (`A` through `4`) that block the opponent from holding the nut low, and when opponents have already checked.
 
-The lowest hand wins. If you haven't yet, run `git pull` in your kit folder to get it. If git refuses, clone the kit again into a new folder and copy your bot across.
+### 4. Residual Neural Network (`bot/data/nn.npz`)
 
-- Aces are low, and straights and flushes don't count, so A-2-3-4-5 is the best hand.
-- Any pair is worse than any hand without one. Ties split the pot.
-- Everything else is the same: the deal, the betting, the blinds and the points.
-- `allin.cards.low_rank(cards)` scores the best five of your cards as a low hand, and the lower score wins. The starter bot and the house bots play lowball now.
+Rule-based thresholds miss nonlinear interactions between equity, pot odds, stack depth, street, and opponent tendencies. To capture these without losing the stability of the base strategy or exceeding the 1 ms budget, the bot runs a small plain-NumPy multilayer perceptron:
 
-## Help
+- **Topology**: `14 -> 16 (tanh) -> 4 (tanh)` (308 total weights, ~12 microseconds per forward pass).
+- **Inputs (14 features)**: equity, pot-odds requirement, equity minus pot odds, street index, facing-bet flag, bet size relative to pot, effective stack in big blinds, pot in big blinds, number of extra opponents, players remaining at the table, opponent `vpip`, `aggr`, `fold_to_bet`, and preflop-raiser indicator.
+- **Outputs (4 bounded nudges)**:
+  - `d_call` in `[-0.16, +0.16]`: shifts calling and 3-bet thresholds.
+  - `d_value` in `[-0.14, +0.14]`: shifts value-betting and raising thresholds.
+  - `d_bluff` in `[-0.90, +0.90]`: scales bluff frequency via `exp(d_bluff)`.
+  - `d_size` in `[-0.40, +0.40]`: scales bet and raise sizing via `exp(d_size)`.
 
-Stuck on the night? Come and talk to Ollie.
+The weights start at exact zeros, so at step 0 the bot behaves identically to the tuned parametric baseline. Because the outputs are bounded and the river nut-freeroll runs before the network, the network cannot introduce catastrophic plays.
 
----
+### 5. Training (`bot/training/`)
 
-This kit belongs to Kernl Digital. You can use it to build and enter a bot for All In.
+The network weights were trained via **Antithetic Evolution Strategies (ES)** with Adam in the fast local simulator (`bot/training/sim.py`):
+
+- Each step samples random weight perturbations `eps` and evaluates both `theta + sigma * eps` and `theta - sigma * eps` on the exact same table seeds and seating arrangements, sharply reducing gradient variance.
+- Training opponents are sampled from a mixed field of self-play copies, strong tuned bots, tight and maniac archetypes, and house bots.
+- Checkpoints are validated on completely disjoint held-out seeds and only saved when they improve head-to-head and mixed-field performance.
+
+## Running Locally
+
+Requires [uv](https://docs.astral.sh/uv/) (which fetches Python 3.11+ automatically):
+
+```sh
+# Play 100 tables against the house bots
+uv run allin play bot/bot.py
+
+# Play against specific opponents
+uv run allin play bot/bot.py --against tag,examples/starter_bot.py
+
+# Print every hand of table 1
+uv run allin play bot/bot.py --show 1
+
+# Package for server upload (bot.py at the top level of the zip)
+cd bot
+zip -r ../submission.zip bot.py data/
+```
