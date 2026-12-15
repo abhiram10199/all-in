@@ -3,4 +3,6 @@ __pycache__/
 *.py[cod]
 *.log
 .DS_Store
+openpoker/runs/
+logs.txt
 secrets.*

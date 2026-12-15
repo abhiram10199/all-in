@@ -112,43 +112,51 @@ def parse_card(c: str) -> tuple[int, int]:
     return (RANK_VAL[c[0].upper()], SUITS.index(c[1].lower()))
 
 
+# Exact 6-max Texas Hold'em preflop hand ordering (strongest -> weakest, 169 classes)
+_PREFLOP_ORDER = [
+    "AA", "KK", "QQ", "JJ", "AKs", "TT", "AQs", "AJs", "KQs", "AKo",
+    "99", "ATs", "KJs", "QJs", "JTs", "AQo", "88", "KTs", "QTs", "A9s",
+    "AJo", "KQo", "77", "T9s", "A8s", "A5s", "K9s", "J9s", "Q9s", "A7s",
+    "A4s", "ATo", "KJo", "66", "98s", "A6s", "A3s", "A2s", "T8s", "QJo",
+    "KTo", "55", "87s", "K8s", "J8s", "Q8s", "K7s", "97s", "76s", "JTo",
+    "QTo", "44", "K6s", "K5s", "86s", "65s", "T7s", "A9o", "33", "K4s",
+    "75s", "54s", "Q7s", "J7s", "96s", "K3s", "22", "A8o", "K2s", "64s",
+    "85s", "Q6s", "T9o", "K9o", "A7o", "A5o", "53s", "Q5s", "74s", "J9o",
+    "Q9o", "T6s", "A4o", "A6o", "Q4s", "J6s", "43s", "95s", "A3o", "63s",
+    "Q3s", "84s", "J5s", "98o", "A2o", "Q2s", "J4s", "52s", "73s", "T8o",
+    "K8o", "J3s", "T5s", "87o", "42s", "J2s", "T4s", "94s", "62s", "K7o",
+    "T3s", "J8o", "Q8o", "83s", "32s", "T2s", "93s", "76o", "K6o", "97o",
+    "86o", "92s", "82s", "72s", "K5o", "65o", "T7o", "K4o", "75o", "54o",
+    "Q7o", "J7o", "96o", "K3o", "K2o", "64o", "85o", "Q6o", "53o", "Q5o",
+    "74o", "T6o", "Q4o", "J6o", "43o", "95o", "63o", "Q3o", "84o", "J5o",
+    "Q2o", "J4o", "52o", "73o", "J3o", "T5o", "42o", "J2o", "T4o", "94o",
+    "62o", "T3o", "83o", "32o", "T2o", "93o", "92o", "82o", "72o",
+]
+
+
+def _build_preflop_pct() -> dict[str, float]:
+    out: dict[str, float] = {}
+    seen = 0.0
+    for name in _PREFLOP_ORDER:
+        combos = 6.0 if len(name) == 2 else (4.0 if name[2] == "s" else 12.0)
+        out[name] = (seen + combos * 0.5) / 1326.0
+        seen += combos
+    return out
+
+
+PREFLOP_PCT = _build_preflop_pct()
+
+
 def preflop_percentile(c1: str, c2: str) -> float:
-    """Return hand percentile in [0.0, 1.0] where 0.0 is AA (strongest) and 1.0 is 72o (weakest)."""
+    """Return exact 6-max hand percentile in [0.0, 1.0] (0.002 = AA, 0.025 = AKo, 0.99 = 72o)."""
     r1, s1 = parse_card(c1)
     r2, s2 = parse_card(c2)
     hi, lo = (r1, r2) if r1 >= r2 else (r2, r1)
-    suited = s1 == s2
-
-    # Chen-like continuous strength score (0..20), then map to approximate percentile
     if hi == lo:
-        base = max(5.0, (hi + 2) * 1.35)
-        if hi == 12:
-            score = 20.0
-        elif hi == 11:
-            score = 18.5
-        elif hi == 10:
-            score = 17.0
-        elif hi == 9:
-            score = 15.5
-        elif hi == 8:
-            score = 14.0
-        else:
-            score = base
+        key = RANKS[hi] + RANKS[lo]
     else:
-        hi_val = {12: 10.0, 11: 8.0, 10: 7.0, 9: 6.0}.get(hi, (hi + 2) / 2.0)
-        gap = hi - lo - 1
-        gap_pen = (0.0, 1.0, 2.0, 4.0)[gap] if gap < 4 else 5.0
-        score = hi_val + (lo + 2) * 0.25 - gap_pen
-        if suited:
-            score += 2.2
-        if gap <= 1 and hi < 10:
-            score += 1.0
-        if hi == 12 and suited:
-            score += 1.0
-
-    # Map score in [-1, 20] -> percentile in [0.0, 1.0] (lower is better)
-    norm = clip((20.0 - score) / 21.0, 0.0, 1.0)
-    return norm ** 1.35
+        key = RANKS[hi] + RANKS[lo] + ("s" if s1 == s2 else "o")
+    return PREFLOP_PCT.get(key, 0.95)
 
 
 class HoldemBot:
@@ -165,6 +173,7 @@ class HoldemBot:
         self.pre_callers: set[str] = set()
         self.street: str = "preflop"
         self.bet_out: bool = False
+        self.raises_this_street: int = 0
         self.opp_checked: set[str] = set()
         self.opp_aggr_streets: Counter[str] = Counter()
 
@@ -196,6 +205,7 @@ class HoldemBot:
         self.pre_callers.clear()
         self.street = "preflop"
         self.bet_out = False
+        self.raises_this_street = 0
         self.opp_checked.clear()
         self.opp_aggr_streets.clear()
 
@@ -205,6 +215,7 @@ class HoldemBot:
         if street != self.street:
             self.street = street
             self.bet_out = False
+            self.raises_this_street = 0
         st = self._st(name)
         if street == "preflop":
             if name not in self.seen_preflop:
@@ -216,6 +227,7 @@ class HoldemBot:
                     st[2] += 1
             if action in ("raise", "all_in"):
                 self.pre_raiser = name
+                self.raises_this_street += 1
             elif action == "call":
                 self.pre_callers.add(name)
         else:
@@ -226,6 +238,7 @@ class HoldemBot:
             if action in ("raise", "all_in"):
                 st[3] += 1
                 self.bet_out = True
+                self.raises_this_street += 1
                 self.opp_aggr_streets[name] += 1
             elif action == "call":
                 st[4] += 1
@@ -388,14 +401,26 @@ class HoldemBot:
 
         if facing:
             bet_ratio = to_call / max(1, pot - to_call)
-            # Discount equity slightly when facing large bets from passive opponents
+            # Discount equity heavily when facing a postflop raise/re-raise (polarized to sets/trips/two-pair+)
             lean = clip(1.4 - 1.6 * avg_aggr, 0.4, 1.3)
-            adj_eq = eq ** (1.0 + 0.35 * lean * min(bet_ratio, 2.0))
+            raise_pen = 0.55 * max(0, self.raises_this_street - 1)
+            adj_eq = eq ** (1.0 + (0.35 * lean + raise_pen) * min(bet_ratio, 2.5))
             pot_odds = to_call / max(1, pot + to_call)
 
-            # Value raise with very strong hands
-            if adj_eq > 0.80 and ("raise" in acts or "all_in" in acts):
+            # Determine our actual made hand category (0=high, 1=pair, 2=two-pair, 3=trips, 4=straight, 5=flush, 6=FH+)
+            hero_cat = eval_7([parse_card(c) for c in hole_cards + board])[0]
+
+            # Never re-raise more than once on a street with just 1 pair (prevents 5-betting AA into trips on paired boards!)
+            can_value_raise = (
+                ("raise" in acts or "all_in" in acts)
+                and (self.raises_this_street <= 1 or hero_cat >= 4)
+            )
+            if can_value_raise and adj_eq > 0.82:
                 return make_raise(my_bet + to_call + int(0.75 * (pot + to_call)))
+
+            # Facing a 3-bet/4-bet postflop with only 1 pair and a huge bet (> 50% stack): fold!
+            if self.raises_this_street >= 3 and hero_cat <= 1 and to_call > 0.35 * my_stack:
+                return passive()
 
             if adj_eq > pot_odds + 0.03:
                 return ("call", None)

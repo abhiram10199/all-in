@@ -18,6 +18,7 @@ import uuid
 import websockets
 
 from holdem_bot import HoldemBot
+from logger import SessionLogger
 
 WS_URL = os.environ.get("OPEN_POKER_WS_URL", "wss://openpoker.ai/ws")
 BUY_IN = int(os.environ.get("OPEN_POKER_BUY_IN", "2000"))
@@ -34,6 +35,8 @@ class OpenPokerRunner:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
         self.bot = HoldemBot()
+        self.session_log = SessionLogger()
+        log.info("Logging run to %s", self.session_log.run_dir)
         self.hero_name: str = ""
         self.hero_seat: int | None = None
         self.table_id: str | None = None
@@ -108,9 +111,12 @@ class OpenPokerRunner:
             self.acted_this_hand.clear()
             if self.hand_id:
                 self.bot.on_hand_start(self.hand_id)
+                my_stack, _ = self._my_stack_and_bet(None)
+                self.session_log.start_hand(self.table_id, self.hand_id, self.hero_seat, my_stack)
 
         elif t == "hole_cards":
             self.hole_cards = list(msg.get("cards", []))
+            self.session_log.set_hole(self.hole_cards)
 
         elif t == "community_cards":
             cards = list(msg.get("cards", []))
@@ -133,6 +139,14 @@ class OpenPokerRunner:
                 if seat in self.seats and msg.get("stack") is not None:
                     self.seats[seat]["stack"] = msg["stack"]
             self.bot.on_player_action(name, act, street)
+            self.session_log.record_action(
+                seat=seat,
+                name=name,
+                action=act,
+                amount=int(msg.get("amount") or 0),
+                street=street,
+                is_hero=(seat == self.hero_seat),
+            )
 
         elif t == "table_state":
             if msg.get("board"):
@@ -168,9 +182,16 @@ class OpenPokerRunner:
             winners = msg.get("winners", [])
             w_str = ", ".join(f"{w.get('name')}(+{w.get('amount')})" for w in winners)
             log.info("Hand %s result: %s", self.hand_id, w_str)
+            self.session_log.finish_hand(
+                board=self.board,
+                winners=winners,
+                final_stacks=msg.get("final_stacks") or {},
+                shown_cards=msg.get("shown_cards") or {},
+                hero_seat=self.hero_seat,
+            )
 
         elif t == "busted":
-            log.info("Busted! Requesting rebuy...")
+            log.info("Busted at table! Requesting rebuy (or rejoining lobby if chips remain)...")
             await self.send(ws, {"type": "rebuy", "amount": 0})
 
         elif t == "rebuy_confirmed":
@@ -191,6 +212,9 @@ class OpenPokerRunner:
             if code == "already_seated" and msg.get("table_id"):
                 self.table_id = msg["table_id"]
                 await self.send(ws, {"type": "resync_request", "table_id": self.table_id})
+            elif code == "cannot_rebuy":
+                log.info("Still have off-table chips; rejoining lobby...")
+                await self.send(ws, {"type": "join_lobby", "buy_in": BUY_IN})
 
     async def _act(self, ws, msg: dict) -> None:
         valid_actions = msg.get("valid_actions", [])
