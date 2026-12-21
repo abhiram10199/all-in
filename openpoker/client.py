@@ -138,7 +138,7 @@ class OpenPokerRunner:
                     self.folded_seats.add(seat)
                 if seat in self.seats and msg.get("stack") is not None:
                     self.seats[seat]["stack"] = msg["stack"]
-            self.bot.on_player_action(name, act, street)
+            self.bot.on_player_action(name, act, street, is_hero=(seat == self.hero_seat))
             self.session_log.record_action(
                 seat=seat,
                 name=name,

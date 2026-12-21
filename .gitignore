@@ -6,3 +6,6 @@ __pycache__/
 openpoker/runs/
 logs.txt
 secrets.*
+
+.arena-credentials
+openpoker/runs_output.txt
