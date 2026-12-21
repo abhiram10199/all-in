@@ -174,6 +174,9 @@ class HoldemBot:
         self.street: str = "preflop"
         self.bet_out: bool = False
         self.raises_this_street: int = 0
+        self.postflop_opp_raises: int = 0
+        self.opp_raised_this_street: bool = False
+        self.opp_raised_last_street: bool = False
         self.opp_checked: set[str] = set()
         self.opp_aggr_streets: Counter[str] = Counter()
 
@@ -206,16 +209,24 @@ class HoldemBot:
         self.street = "preflop"
         self.bet_out = False
         self.raises_this_street = 0
+        self.postflop_opp_raises = 0
+        self.opp_raised_this_street = False
+        self.opp_raised_last_street = False
         self.opp_checked.clear()
         self.opp_aggr_streets.clear()
 
-    def on_player_action(self, name: str, action: str, street: str) -> None:
+    def on_player_action(self, name: str, action: str, street: str, is_hero: bool = False) -> None:
         if not name:
             return
         if street != self.street:
+            if self.street != "preflop":
+                self.opp_raised_last_street = self.opp_raised_this_street
+            else:
+                self.opp_raised_last_street = False
             self.street = street
             self.bet_out = False
             self.raises_this_street = 0
+            self.opp_raised_this_street = False
         st = self._st(name)
         if street == "preflop":
             if name not in self.seen_preflop:
@@ -237,6 +248,10 @@ class HoldemBot:
                     st[6] += 1
             if action in ("raise", "all_in"):
                 st[3] += 1
+                if self.bet_out and not is_hero:
+                    # Opponent raised an existing postflop bet (not just opening a street)
+                    self.postflop_opp_raises += 1
+                    self.opp_raised_this_street = True
                 self.bet_out = True
                 self.raises_this_street += 1
                 self.opp_aggr_streets[name] += 1
@@ -399,18 +414,46 @@ class HoldemBot:
         avg_fold = sum(self.fold_to_bet(n) for n in opp_names) / n_opp
         avg_aggr = sum(self.aggr(n) for n in opp_names) / n_opp
 
+        # Determine our actual made hand category (0=high, 1=pair, 2=two-pair, 3=trips, 4=straight, 5=flush, 6=FH+)
+        hero_cat = eval_7([parse_card(c) for c in hole_cards + board])[0]
+
+        # Check scary board textures (3+ of one suit on turn/river)
+        b_cards = [parse_card(c) for c in board]
+        suit_cnts = Counter(s for _, s in b_cards)
+        flush_board = max(suit_cnts.values()) >= 3
+
         if facing:
             bet_ratio = to_call / max(1, pot - to_call)
-            # Discount equity heavily when facing a postflop raise/re-raise (polarized to sets/trips/two-pair+)
+            to_call_bb = to_call / max(1, bb)
+
+            # Never hero-call river bets with High Card (nothing)
+            if len(board) == 5 and hero_cat == 0:
+                return passive()
+
+            # Deep-stack BB-based commitment guards (prevents bleeding 500-1000 BB with 1-pair/2-pair when deep!)
+            if hero_cat <= 1:
+                if to_call_bb > 60.0:
+                    return passive()
+                if (self.postflop_opp_raises >= 1 or self.raises_this_street >= 2) and to_call_bb > 25.0:
+                    return passive()
+            elif hero_cat == 2:
+                if self.postflop_opp_raises >= 2 and to_call_bb > 120.0:
+                    return passive()
+                if flush_board and self.raises_this_street >= 2 and to_call_bb > 60.0:
+                    return passive()
+            elif hero_cat == 3:
+                if flush_board and self.postflop_opp_raises >= 2 and to_call_bb > 150.0:
+                    return passive()
+
+            # Cumulative range discount across ALL postflop opponent raises
             lean = clip(1.4 - 1.6 * avg_aggr, 0.4, 1.3)
-            raise_pen = 0.55 * max(0, self.raises_this_street - 1)
+            raise_pen = 0.50 * max(self.postflop_opp_raises, max(0, self.raises_this_street - 1))
+            if flush_board and len(board) == 5 and self.raises_this_street >= 2 and hero_cat <= 2:
+                raise_pen += 0.90
             adj_eq = eq ** (1.0 + (0.35 * lean + raise_pen) * min(bet_ratio, 2.5))
             pot_odds = to_call / max(1, pot + to_call)
 
-            # Determine our actual made hand category (0=high, 1=pair, 2=two-pair, 3=trips, 4=straight, 5=flush, 6=FH+)
-            hero_cat = eval_7([parse_card(c) for c in hole_cards + board])[0]
-
-            # Never re-raise more than once on a street with just 1 pair (prevents 5-betting AA into trips on paired boards!)
+            # Never re-raise more than once on a street unless we have straight/flush/full house+
             can_value_raise = (
                 ("raise" in acts or "all_in" in acts)
                 and (self.raises_this_street <= 1 or hero_cat >= 4)
@@ -418,22 +461,29 @@ class HoldemBot:
             if can_value_raise and adj_eq > 0.82:
                 return make_raise(my_bet + to_call + int(0.75 * (pot + to_call)))
 
-            # Facing a 3-bet/4-bet postflop with only 1 pair and a huge bet (> 50% stack): fold!
-            if self.raises_this_street >= 3 and hero_cat <= 1 and to_call > 0.35 * my_stack:
-                return passive()
-
             if adj_eq > pot_odds + 0.03:
                 return ("call", None)
             return passive()
 
         # Checked to us (not facing a bet)
+        # Never donk-bet into an opponent who raised us on the previous street unless we have a monster (straight+)
+        if self.opp_raised_last_street and hero_cat < 4:
+            return passive()
+
         value_thresh = 0.58 + clip((avg_fold - 0.45) * 0.15, -0.06, 0.06)
+        if self.postflop_opp_raises >= 1 and hero_cat <= 2:
+            value_thresh += 0.14  # Pot-control medium hands after facing earlier postflop raise
         if eq > value_thresh:
             strong = clip((eq - value_thresh) / max(0.05, 1.0 - value_thresh), 0.0, 1.0)
             bet_mult = 0.42 + 0.45 * strong
             if avg_fold < 0.32:
                 bet_mult *= 1.15  # Value bet bigger vs calling stations
             return make_raise(my_bet + max(int(pot * bet_mult), bb))
+
+        # C-bet dry flops as the preflop raiser heads-up with high-equity unpaired hands (e.g. AK on Q-5-2)
+        if len(board) == 3 and n_opp == 1 and self.pre_raiser == hero_name and eq > 0.44:
+            if self.rng.random() < 0.60:
+                return make_raise(my_bet + max(int(pot * 0.38), bb))
 
         # Polarized bluffing / c-betting / capped-range stabbing
         bluff_cap = 0.24 if len(board) == 5 else 0.34
