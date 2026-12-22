@@ -1,17 +1,21 @@
-"""Standard 6-max No-Limit Texas Hold'em bot adapted from the Liverpool All In winner.
+"""Standard 6-max No-Limit Texas Hold'em bot for OpenPoker (v2 — Range-vs-Range + Deep-Stack Cash).
 
-Architecture:
-- Exact 7-card Hold'em hand evaluator + fast Monte Carlo equity (~400 rollouts, ~15ms)
-- Position-aware preflop ranges (169 hand classes) with 3-betting, 4-betting, and BB defense
-- Persistent per-player Bayesian opponent profiling (VPIP, PFR, aggression, fold-to-bet, capped ranges)
-- Polarized postflop value betting, capped-range stabbing, and nut protection
-- Cash-game EV (fixed 10/20 blinds on OpenPoker)
+Upgrades over v1:
+- Range-weighted Monte Carlo equity (samples opponent hands from their estimated preflop/postflop range,
+  NOT 100% random hands) + exact deterministic river enumeration when heads-up!
+- Deep-stack implied-odds calling (set-mining pocket pairs & suited connectors when >= 50 BB deep)
+- Exploitative overbetting (1.15x-1.50x pot) with monsters vs calling stations, smaller sizing vs nits
+- Persistent JSON opponent database (survives restarts across the 14-day season)
+- Cumulative multi-street postflop raise tracking & BB-based deep-stack commitment guards
 """
 
 from __future__ import annotations
 
+import json
 import random
 from collections import Counter
+from itertools import combinations
+from pathlib import Path
 
 RANKS = "23456789TJQKA"
 RANK_VAL = {r: i for i, r in enumerate(RANKS)}  # 0 ('2') .. 12 ('A')
@@ -32,7 +36,6 @@ def eval_7(cards: list[tuple[int, int]]) -> tuple[int, ...]:
         suit_ranks[s].append(r)
         counts[r] += 1
 
-    # Check flush / straight flush
     flush_suit = -1
     for s in range(4):
         if len(suit_ranks[s]) >= 5:
@@ -45,7 +48,6 @@ def eval_7(cards: list[tuple[int, int]]) -> tuple[int, ...]:
         if sf_high >= 0:
             return (8, sf_high)
 
-    # Group by multiplicity
     quads, trips, pairs, singles = [], [], [], []
     for r in range(12, -1, -1):
         c = counts[r]
@@ -59,7 +61,7 @@ def eval_7(cards: list[tuple[int, int]]) -> tuple[int, ...]:
             singles.append(r)
 
     if quads:
-        kicker = max([r for r in range(12, -1, -1) if counts[r] > 0 and r != quads[0]])
+        kicker = max(r for r in range(12, -1, -1) if counts[r] > 0 and r != quads[0])
         return (7, quads[0], kicker)
 
     if trips and (len(trips) >= 2 or pairs):
@@ -91,7 +93,6 @@ def eval_7(cards: list[tuple[int, int]]) -> tuple[int, ...]:
 
 
 def _straight_high(desc_unique_ranks: list[int]) -> int:
-    """Return highest rank of a 5-card straight (3 for A-2-3-4-5 wheel), or -1."""
     if len(desc_unique_ranks) < 5:
         return -1
     run = 1
@@ -102,7 +103,6 @@ def _straight_high(desc_unique_ranks: list[int]) -> int:
                 return desc_unique_ranks[i - 3]
         else:
             run = 1
-    # Wheel: A-5-4-3-2 -> ranks [12, 3, 2, 1, 0]
     if desc_unique_ranks[0] == 12 and all(r in desc_unique_ranks for r in (3, 2, 1, 0)):
         return 3
     return -1
@@ -147,10 +147,10 @@ def _build_preflop_pct() -> dict[str, float]:
 PREFLOP_PCT = _build_preflop_pct()
 
 
-def preflop_percentile(c1: str, c2: str) -> float:
-    """Return exact 6-max hand percentile in [0.0, 1.0] (0.002 = AA, 0.025 = AKo, 0.99 = 72o)."""
-    r1, s1 = parse_card(c1)
-    r2, s2 = parse_card(c2)
+def combo_pct(c1: tuple[int, int], c2: tuple[int, int]) -> float:
+    """Fast percentile lookup for two parsed (rank, suit) cards."""
+    r1, s1 = c1
+    r2, s2 = c2
     hi, lo = (r1, r2) if r1 >= r2 else (r2, r1)
     if hi == lo:
         key = RANKS[hi] + RANKS[lo]
@@ -159,17 +159,43 @@ def preflop_percentile(c1: str, c2: str) -> float:
     return PREFLOP_PCT.get(key, 0.95)
 
 
-class HoldemBot:
-    """Cash-game 6-max No-Limit Texas Hold'em bot for OpenPoker."""
+def preflop_percentile(c1: str, c2: str) -> float:
+    return combo_pct(parse_card(c1), parse_card(c2))
 
-    def __init__(self) -> None:
+
+def is_pair_or_suited_connector(c1: str, c2: str) -> bool:
+    r1, s1 = parse_card(c1)
+    r2, s2 = parse_card(c2)
+    if r1 == r2:
+        return True
+    hi, lo = (r1, r2) if r1 >= r2 else (r2, r1)
+    if s1 == s2 and (hi - lo <= 2 or hi == 12):  # suited connectors/gappers & suited aces
+        return True
+    return False
+
+
+class HoldemBot:
+    """Range-vs-range 6-max No-Limit Texas Hold'em bot for OpenPoker."""
+
+    def __init__(self, stats_path: Path | None = None) -> None:
         self.rng = random.Random()
-        # Persistent per-player-name stats: [pre_chances, vpip, pfr, post_bets, post_calls, faced_bet, folded_to_bet]
+        self.stats_path = stats_path
+        # Persistent per-player stats: [0:pre_chances, 1:vpip, 2:pfr, 3:post_bets, 4:post_calls, 5:faced_bet, 6:folded_to_bet]
         self.stats: dict[str, list[int]] = {}
-        # Per-hand tracking
+        self._hands_since_save = 0
+        if self.stats_path and self.stats_path.exists():
+            try:
+                loaded = json.loads(self.stats_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.stats = {k: list(v) for k, v in loaded.items() if isinstance(v, list) and len(v) == 7}
+            except Exception:
+                pass
+
+        # Per-hand state
         self.hand_id: str | None = None
         self.seen_preflop: set[str] = set()
         self.pre_raiser: str | None = None
+        self.pre_raises: int = 0
         self.pre_callers: set[str] = set()
         self.street: str = "preflop"
         self.bet_out: bool = False
@@ -180,10 +206,49 @@ class HoldemBot:
         self.opp_checked: set[str] = set()
         self.opp_aggr_streets: Counter[str] = Counter()
 
+    def save_stats(self) -> None:
+        if not self.stats_path:
+            return
+        try:
+            self.stats_path.parent.mkdir(parents=True, exist_ok=True)
+            self.stats_path.write_text(json.dumps(self.stats), encoding="utf-8")
+        except Exception:
+            pass
+
     def _st(self, name: str) -> list[int]:
         if name not in self.stats:
             self.stats[name] = [0] * 7
         return self.stats[name]
+
+    def seed_hud_stats(
+        self,
+        name: str,
+        sample_size: int,
+        vpip: float | None,
+        pfr: float | None,
+        af: float | None,
+        wtsd: float | None,
+        bluff_pct: float | None = None,
+    ) -> None:
+        if not name or sample_size < 10:
+            return
+        n = min(int(sample_size), 60)
+        st = self._st(name)
+        if vpip is not None:
+            st[0] = n
+            st[1] = int(round(clip(vpip, 0.05, 0.95) * n))
+        if pfr is not None:
+            st[2] = int(round(clip(pfr, 0.02, 0.90) * n))
+        if af is not None:
+            aggr_p = clip(af / (af + 1.5), 0.10, 0.85)
+            if bluff_pct is not None and bluff_pct > 0.25:
+                aggr_p = clip(aggr_p + 0.12, 0.10, 0.90)
+            st[3] = int(round(aggr_p * n))
+            st[4] = int(round((1.0 - aggr_p) * n * 0.6))
+        if wtsd is not None:
+            fold_p = clip(0.72 - 1.15 * wtsd, 0.15, 0.78)
+            st[5] = n
+            st[6] = int(round(fold_p * n))
 
     def vpip(self, name: str) -> float:
         st = self._st(name)
@@ -205,6 +270,7 @@ class HoldemBot:
         self.hand_id = hand_id
         self.seen_preflop.clear()
         self.pre_raiser = None
+        self.pre_raises = 0
         self.pre_callers.clear()
         self.street = "preflop"
         self.bet_out = False
@@ -214,6 +280,10 @@ class HoldemBot:
         self.opp_raised_last_street = False
         self.opp_checked.clear()
         self.opp_aggr_streets.clear()
+        self._hands_since_save += 1
+        if self._hands_since_save >= 10:
+            self._hands_since_save = 0
+            self.save_stats()
 
     def on_player_action(self, name: str, action: str, street: str, is_hero: bool = False) -> None:
         if not name:
@@ -238,6 +308,7 @@ class HoldemBot:
                     st[2] += 1
             if action in ("raise", "all_in"):
                 self.pre_raiser = name
+                self.pre_raises += 1
                 self.raises_this_street += 1
             elif action == "call":
                 self.pre_callers.add(name)
@@ -249,7 +320,6 @@ class HoldemBot:
             if action in ("raise", "all_in"):
                 st[3] += 1
                 if self.bet_out and not is_hero:
-                    # Opponent raised an existing postflop bet (not just opening a street)
                     self.postflop_opp_raises += 1
                     self.opp_raised_this_street = True
                 self.bet_out = True
@@ -260,34 +330,131 @@ class HoldemBot:
             elif action == "check":
                 self.opp_checked.add(name)
 
-    def monte_carlo_equity(
+    def _estimate_opp_range(self, name: str) -> float:
+        """Estimate top-q preflop range width for opponent `name` based on preflop & postflop actions."""
+        if self.pre_raiser == name:
+            if self.pre_raises >= 2:
+                q = clip(self.pfr(name) * 0.55, 0.05, 0.16)
+            else:
+                q = clip(self.pfr(name) * 1.25, 0.12, 0.42)
+        elif name in self.pre_callers:
+            q = clip(self.vpip(name) * 1.15, 0.18, 0.55)
+        else:
+            q = clip(self.vpip(name) * 1.35, 0.30, 0.85)
+        aggr_st = self.opp_aggr_streets.get(name, 0)
+        if aggr_st >= 2:
+            q *= 0.72
+        elif aggr_st == 1:
+            q *= 0.86
+        return clip(q, 0.05, 1.0)
+
+    def exact_river_equity(
         self,
         hole: list[str],
         board: list[str],
-        n_opp: int,
-        samples: int = 350,
+        opp_name: str,
+        facing: bool,
+        bet_ratio: float,
     ) -> tuple[float, float, float]:
-        """Fast Monte Carlo equity returning (equity, win_prob, lose_prob)."""
+        """Exact deterministic 100% river equity vs opponent's estimated range (heads-up)."""
+        hero_cards = [parse_card(c) for c in hole]
+        board_cards = [parse_card(c) for c in board]
+        dead = set(hero_cards) | set(board_cards)
+        rem = [c for c in DECK_INT if c not in dead]
+        hero_rank = eval_7(hero_cards + board_cards)
+
+        q = self._estimate_opp_range(opp_name)
+        opp_ranks = []
+        for c1, c2 in combinations(rem, 2):
+            pc = combo_pct(c1, c2)
+            w = 1.0 if pc <= q else (0.12 if pc <= q + 0.15 else 0.02)
+            opp_ranks.append((eval_7([c1, c2] + board_cards), w))
+
+        if facing:
+            opp_ranks.sort(key=lambda x: x[0], reverse=True)
+            total_w = sum(w for _, w in opp_ranks)
+            aggr_factor = clip(self.aggr(opp_name) / 0.32, 0.45, 2.2)
+            raise_shrink = 0.55 ** max(0, self.raises_this_street - 1)
+            beta = clip(0.42 * aggr_factor * raise_shrink / (1.0 + 0.45 * min(bet_ratio, 3.0)), 0.06, 0.75)
+            bluff_w = clip(0.14 * aggr_factor * raise_shrink, 0.02, 0.32)
+
+            cum = 0.0
+            narrowed = []
+            for rk, w in opp_ranks:
+                in_val = cum <= beta * total_w
+                cum += w
+                narrowed.append((rk, w if in_val else w * bluff_w))
+            opp_ranks = narrowed
+
+        win_w = tie_w = lose_w = 0.0
+        for rk, w in opp_ranks:
+            if hero_rank > rk:
+                win_w += w
+            elif hero_rank == rk:
+                tie_w += w
+            else:
+                lose_w += w
+        tot = win_w + tie_w + lose_w
+        if tot <= 0:
+            return 0.5, 0.0, 0.0
+        return (win_w + 0.5 * tie_w) / tot, win_w / tot, lose_w / tot
+
+    def range_monte_carlo_equity(
+        self,
+        hole: list[str],
+        board: list[str],
+        opp_names: list[str],
+        samples: int = 320,
+    ) -> tuple[float, float, float]:
+        """Range-weighted Monte Carlo equity (samples opponent hands from their estimated top-q range)."""
         hero_cards = [parse_card(c) for c in hole]
         board_cards = [parse_card(c) for c in board]
         dead = set(hero_cards) | set(board_cards)
         rem = [c for c in DECK_INT if c not in dead]
         need_board = 5 - len(board_cards)
-        need_total = need_board + 2 * n_opp
+        opp_qs = [self._estimate_opp_range(n) for n in opp_names]
 
-        wins = 0.0
-        ties = 0.0
-        losses = 0.0
+        all_combos = list(combinations(rem, 2))
+        opp_pools: list[list[tuple[tuple[int, int], tuple[int, int]]]] = []
+        for q in opp_qs:
+            pool = [ab for ab in all_combos if combo_pct(ab[0], ab[1]) <= q]
+            if len(pool) < 15:
+                pool = all_combos
+            opp_pools.append(pool)
+
+        wins = ties = losses = 0.0
+        choice = self.rng.choice
         sample_fn = self.rng.sample
+        valid_samples = 0
+
         for _ in range(samples):
-            draw = sample_fn(rem, need_total)
-            full_board = board_cards + draw[:need_board]
+            used: set[tuple[int, int]] = set()
+            opp_hands = []
+            ok = True
+            for pool in opp_pools:
+                for _attempt in range(8):
+                    c1, c2 = choice(pool)
+                    if c1 not in used and c2 not in used:
+                        used.add(c1)
+                        used.add(c2)
+                        opp_hands.append((c1, c2))
+                        break
+                else:
+                    ok = False
+                    break
+            if not ok:
+                continue
+
+            if need_board > 0:
+                avail_board = [c for c in rem if c not in used]
+                full_board = board_cards + sample_fn(avail_board, need_board)
+            else:
+                full_board = board_cards
+
             hero_rank = eval_7(hero_cards + full_board)
             best_opp = (-1,)
-            idx = need_board
-            for _ in range(n_opp):
-                r = eval_7([draw[idx], draw[idx + 1]] + full_board)
-                idx += 2
+            for c1, c2 in opp_hands:
+                r = eval_7([c1, c2] + full_board)
                 if r > best_opp:
                     best_opp = r
             if hero_rank > best_opp:
@@ -296,11 +463,12 @@ class HoldemBot:
                 ties += 1.0
             else:
                 losses += 1.0
-        inv = 1.0 / samples
-        win_p = wins * inv
-        tie_p = ties * inv
-        lose_p = losses * inv
-        return win_p + 0.5 * tie_p, win_p, lose_p
+            valid_samples += 1
+
+        if valid_samples == 0:
+            return 0.5, 0.5, 0.5
+        inv = 1.0 / valid_samples
+        return (wins + 0.5 * ties) * inv, wins * inv, losses * inv
 
     def decide(
         self,
@@ -332,7 +500,7 @@ class HoldemBot:
                 lo = int(acts["raise"].get("min", target))
                 hi = int(acts["raise"].get("max", target))
                 amt = int(clip(target, lo, hi))
-                if amt >= int(0.80 * hi) and "all_in" in acts:
+                if amt >= int(0.82 * hi) and "all_in" in acts:
                     return ("all_in", None)
                 return ("raise", amt)
             if "all_in" in acts:
@@ -356,85 +524,80 @@ class HoldemBot:
             pc = preflop_percentile(hole_cards[0], hole_cards[1])
             top_bet = my_bet + to_call
 
-            # Unopened pot (no raise yet, to_call <= bb)
             if not facing or (to_call <= bb and self.pre_raiser is None):
-                # Short-stack push/fold (< 12 BB)
                 if eff_bb <= 12.0:
-                    shove_thresh = clip(0.32 - 0.04 * max(0, players_behind - 1), 0.14, 0.45)
+                    shove_thresh = clip(0.34 - 0.04 * max(0, players_behind - 1), 0.14, 0.48)
                     if pc < shove_thresh:
                         return make_raise(my_bet + my_stack)
                     return passive()
 
-                # Position-based opening range: BTN ~42%, CO ~30%, MP ~22%, UTG ~17%
-                open_width = 0.42 / (1.0 + 0.35 * max(0, players_behind - 1))
+                open_width = 0.44 / (1.0 + 0.34 * max(0, players_behind - 1))
                 if n_opp == 1:
-                    open_width = 0.62
-                # Adapt to tight/loose opponents
+                    open_width = 0.65
                 avg_vpip = sum(self.vpip(n) for n in opp_names) / n_opp
-                open_width *= clip(1.0 + 0.8 * (0.28 - avg_vpip), 0.65, 1.40)
+                open_width *= clip(1.0 + 0.85 * (0.28 - avg_vpip), 0.65, 1.45)
 
+                limpers = len(self.pre_callers)
                 if pc < open_width:
-                    limpers = len(self.pre_callers)
-                    return make_raise(int(bb * (2.5 + limpers)))
+                    size_mult = (3.2 + limpers) if limpers > 0 else 2.5
+                    return make_raise(int(bb * size_mult))
                 return passive()
 
-            # Facing a preflop raise
             raiser = self.pre_raiser or opp_names[0]
             raiser_pfr = self.pfr(raiser)
             pot_odds = to_call / max(1, pot + to_call)
 
-            # 3-bet / 4-bet with premiums
-            threebet_thresh = clip(0.08 * (raiser_pfr / 0.18), 0.04, 0.14)
+            threebet_thresh = clip(0.085 * (raiser_pfr / 0.18), 0.045, 0.15)
             if pc < threebet_thresh and top_bet < 15 * bb:
                 return make_raise(int(top_bet * 3.0))
-            if pc < 0.035:  # AA, KK, QQ, AKs
+            if pc < 0.025:  # AA, KK, QQ, AKs
                 return make_raise(my_bet + my_stack)
 
-            # Call with playable hands getting good pot odds
-            defend_thresh = clip(0.30 * (raiser_pfr / 0.18) - 0.35 * pot_odds, 0.06, 0.38)
+            # Deep-stack implied-odds set-mining & suited connectors (when >= 50 BB deep vs <= 3.5 BB open)
+            if eff_bb >= 50.0 and to_call <= 3.5 * bb and self.pre_raises <= 1:
+                if is_pair_or_suited_connector(hole_cards[0], hole_cards[1]) and pc < 0.45:
+                    return ("call", None)
+
+            defend_thresh = clip(0.32 * (raiser_pfr / 0.18) - 0.35 * pot_odds, 0.06, 0.40)
             if to_call <= 3.0 * bb and pc < defend_thresh:
                 return ("call", None)
             if to_call <= 8.0 * bb and pc < 0.14:
                 return ("call", None)
-            if pc < 0.06:  # Strong premiums call shoves
+            if pc < 0.055:
                 return ("call", None)
             return passive()
 
         # ================= POSTFLOP =================
-        samples = 450 if len(board) == 5 else 320
-        eq, win_p, lose_p = self.monte_carlo_equity(hole_cards, board, n_opp, samples=samples)
+        bet_ratio = to_call / max(1, pot - to_call) if facing else 0.0
+        if len(board) == 5 and n_opp == 1:
+            eq, win_p, lose_p = self.exact_river_equity(hole_cards, board, opp_names[0], facing, bet_ratio)
+        else:
+            samples = 340 if len(board) == 5 else 280
+            eq, win_p, lose_p = self.range_monte_carlo_equity(hole_cards, board, opp_names, samples=samples)
 
-        # Hard-protected River Nut / Board-Lock Freeroll (lose_p == 0 -> never fold!)
         if len(board) == 5 and lose_p <= 0.005:
             if win_p <= 0.005:
-                # Board lock (guaranteed split): overbet/shove freeroll
                 return make_raise(my_bet + max(int(pot * 1.25), bb))
-            return make_raise(my_bet + max(int(pot * 0.90), bb))
+            return make_raise(my_bet + max(int(pot * 1.20), bb))
 
         avg_fold = sum(self.fold_to_bet(n) for n in opp_names) / n_opp
         avg_aggr = sum(self.aggr(n) for n in opp_names) / n_opp
-
-        # Determine our actual made hand category (0=high, 1=pair, 2=two-pair, 3=trips, 4=straight, 5=flush, 6=FH+)
         hero_cat = eval_7([parse_card(c) for c in hole_cards + board])[0]
 
-        # Check scary board textures (3+ of one suit on turn/river)
         b_cards = [parse_card(c) for c in board]
         suit_cnts = Counter(s for _, s in b_cards)
         flush_board = max(suit_cnts.values()) >= 3
 
         if facing:
-            bet_ratio = to_call / max(1, pot - to_call)
             to_call_bb = to_call / max(1, bb)
 
-            # Never hero-call river bets with High Card (nothing)
             if len(board) == 5 and hero_cat == 0:
                 return passive()
 
-            # Deep-stack BB-based commitment guards (prevents bleeding 500-1000 BB with 1-pair/2-pair when deep!)
             if hero_cat <= 1:
-                if to_call_bb > 60.0:
+                if to_call_bb > 100.0:
                     return passive()
-                if (self.postflop_opp_raises >= 1 or self.raises_this_street >= 2) and to_call_bb > 25.0:
+                if self.postflop_opp_raises >= 1 and to_call_bb > 45.0 and eq < 0.84:
                     return passive()
             elif hero_cat == 2:
                 if self.postflop_opp_raises >= 2 and to_call_bb > 120.0:
@@ -445,57 +608,57 @@ class HoldemBot:
                 if flush_board and self.postflop_opp_raises >= 2 and to_call_bb > 150.0:
                     return passive()
 
-            # Cumulative range discount across ALL postflop opponent raises
-            lean = clip(1.4 - 1.6 * avg_aggr, 0.4, 1.3)
-            raise_pen = 0.50 * max(self.postflop_opp_raises, max(0, self.raises_this_street - 1))
-            if flush_board and len(board) == 5 and self.raises_this_street >= 2 and hero_cat <= 2:
-                raise_pen += 0.90
-            adj_eq = eq ** (1.0 + (0.35 * lean + raise_pen) * min(bet_ratio, 2.5))
+            if len(board) == 5 and n_opp == 1:
+                adj_eq = eq
+            else:
+                lean = clip(1.3 - 1.4 * avg_aggr, 0.4, 1.25)
+                raise_pen = 0.40 * max(self.postflop_opp_raises, max(0, self.raises_this_street - 1))
+                adj_eq = eq ** (1.0 + (0.28 * lean + raise_pen) * min(bet_ratio, 2.5))
             pot_odds = to_call / max(1, pot + to_call)
 
-            # Never re-raise more than once on a street unless we have straight/flush/full house+
             can_value_raise = (
                 ("raise" in acts or "all_in" in acts)
                 and (self.raises_this_street <= 1 or hero_cat >= 4)
             )
-            if can_value_raise and adj_eq > 0.82:
-                return make_raise(my_bet + to_call + int(0.75 * (pot + to_call)))
+            if can_value_raise and adj_eq > 0.80:
+                raise_mult = 1.05 if (hero_cat >= 3 and avg_fold < 0.40) else 0.75
+                return make_raise(my_bet + to_call + int(raise_mult * (pot + to_call)))
 
-            if adj_eq > pot_odds + 0.03:
+            if adj_eq > pot_odds + 0.025:
                 return ("call", None)
             return passive()
 
-        # Checked to us (not facing a bet)
-        # Never donk-bet into an opponent who raised us on the previous street unless we have a monster (straight+)
-        if self.opp_raised_last_street and hero_cat < 4:
+        if self.opp_raised_last_street and hero_cat < 4 and eq < 0.74:
             return passive()
 
-        value_thresh = 0.58 + clip((avg_fold - 0.45) * 0.15, -0.06, 0.06)
+        value_thresh = 0.56 + clip((avg_fold - 0.45) * 0.16, -0.07, 0.06)
         if self.postflop_opp_raises >= 1 and hero_cat <= 2:
-            value_thresh += 0.14  # Pot-control medium hands after facing earlier postflop raise
+            value_thresh += 0.12
         if eq > value_thresh:
             strong = clip((eq - value_thresh) / max(0.05, 1.0 - value_thresh), 0.0, 1.0)
-            bet_mult = 0.42 + 0.45 * strong
-            if avg_fold < 0.32:
-                bet_mult *= 1.15  # Value bet bigger vs calling stations
+            bet_mult = 0.42 + 0.48 * strong
+            if len(board) >= 4 and eq > 0.86 and hero_cat >= 2 and avg_fold < 0.42:
+                bet_mult = clip(1.15 + 0.35 * (0.42 - avg_fold) / 0.25, 1.15, 1.50)
+            elif avg_fold < 0.34:
+                bet_mult *= 1.15
+            elif avg_fold > 0.56:
+                bet_mult *= 0.82
             return make_raise(my_bet + max(int(pot * bet_mult), bb))
 
-        # C-bet dry flops as the preflop raiser heads-up with high-equity unpaired hands (e.g. AK on Q-5-2)
-        if len(board) == 3 and n_opp == 1 and self.pre_raiser == hero_name and eq > 0.44:
-            if self.rng.random() < 0.60:
+        if len(board) == 3 and n_opp == 1 and self.pre_raiser == hero_name and eq > 0.42:
+            if self.rng.random() < 0.65:
                 return make_raise(my_bet + max(int(pot * 0.38), bb))
 
-        # Polarized bluffing / c-betting / capped-range stabbing
         bluff_cap = 0.24 if len(board) == 5 else 0.34
-        if n_opp <= 2 and eq < bluff_cap and avg_fold > 0.30:
-            chance = 0.16 * clip((avg_fold / 0.45) ** 2, 0.0, 2.5)
+        if n_opp <= 2 and eq < bluff_cap and avg_fold > 0.32:
+            chance = 0.17 * clip((avg_fold / 0.45) ** 2, 0.0, 2.6)
             if self.pre_raiser == hero_name:
                 chance *= 1.45
             if all(n in self.opp_checked and self.opp_aggr_streets[n] == 0 for n in opp_names):
-                chance *= 1.40
+                chance *= 1.45
             if n_opp == 2:
                 chance *= 0.45
             if self.rng.random() < chance:
-                return make_raise(my_bet + max(int(pot * 0.58), bb))
+                return make_raise(my_bet + max(int(pot * 0.55), bb))
 
         return passive()

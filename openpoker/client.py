@@ -14,6 +14,7 @@ import logging
 import os
 import sys
 import uuid
+from pathlib import Path
 
 import websockets
 
@@ -34,7 +35,8 @@ log = logging.getLogger("openpoker")
 class OpenPokerRunner:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
-        self.bot = HoldemBot()
+        stats_file = Path(__file__).parent / "runs" / "opponent_stats.json"
+        self.bot = HoldemBot(stats_path=stats_file)
         self.session_log = SessionLogger()
         log.info("Logging run to %s", self.session_log.run_dir)
         self.hero_name: str = ""
