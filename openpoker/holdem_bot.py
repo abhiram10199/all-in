@@ -1,12 +1,11 @@
-"""Standard 6-max No-Limit Texas Hold'em bot for OpenPoker (v2 — Range-vs-Range + Deep-Stack Cash).
+"""Standard 6-max No-Limit Texas Hold'em bot for OpenPoker (v2.5 — Range-vs-Range + Paired/4-Flush Board Awareness).
 
-Upgrades over v1:
-- Range-weighted Monte Carlo equity (samples opponent hands from their estimated preflop/postflop range,
-  NOT 100% random hands) + exact deterministic river enumeration when heads-up!
-- Deep-stack implied-odds calling (set-mining pocket pairs & suited connectors when >= 50 BB deep)
-- Exploitative overbetting (1.15x-1.50x pot) with monsters vs calling stations, smaller sizing vs nits
-- Persistent JSON opponent database (survives restarts across the 14-day season)
-- Cumulative multi-street postflop raise tracking & BB-based deep-stack commitment guards
+Upgrades in v2.5 (from 7,800-hand OpenPoker history analysis):
+- Effective hand category: distinguishes real two-pair from 1-pair on a paired board (fixes -14k bleed),
+  and downgrades weak flushes (< J-high) on 4-flush boards (fixes -3.2k 6-high flush stack-off)
+- Tighter river calling discipline (OpenPoker bots heavily under-bluff big river bets/raises)
+- Never donk-bets into a previous-street raiser with eff_cat < 4 (fixes -4k river bet-folds)
+- Deep-stack preflop 4-bet/5-bet discipline (protects 400+ BB stacks from KK vs AA coolers & AJ 4-bets)
 """
 
 from __future__ import annotations
@@ -172,6 +171,32 @@ def is_pair_or_suited_connector(c1: str, c2: str) -> bool:
     if s1 == s2 and (hi - lo <= 2 or hi == 12):  # suited connectors/gappers & suited aces
         return True
     return False
+
+
+def effective_category(hole_cards: list[str], board: list[str]) -> int:
+    """Return effective hand strength category (0..8), downgrading fake two-pair on paired boards
+    and weak (< J-high) flushes on 4-flush boards so commitment guards don't overvalue them."""
+    h_cards = [parse_card(c) for c in hole_cards]
+    b_cards = [parse_card(c) for c in board]
+    raw_rank = eval_7(h_cards + b_cards)
+    cat = raw_rank[0]
+
+    # Paired board: if we have "two pair" (cat == 2) only because the board is paired,
+    # it plays like one pair (cat = 1), not real two pair!
+    b_rank_counts = Counter(r for r, _ in b_cards)
+    board_paired = max(b_rank_counts.values(), default=0) >= 2
+    if cat == 2 and board_paired:
+        return 1
+
+    # 4-flush board: a flush using only 1 hole card below Jack (< rank 9) is a weak bluff-catcher
+    b_suit_counts = Counter(s for _, s in b_cards)
+    if cat == 5 and max(b_suit_counts.values(), default=0) >= 4:
+        f_suit = max(b_suit_counts, key=lambda s: b_suit_counts[s])
+        hero_f_ranks = [r for r, s in h_cards if s == f_suit]
+        if not hero_f_ranks or max(hero_f_ranks) < 9:  # below Jack
+            return 1
+
+    return cat
 
 
 class HoldemBot:
@@ -373,10 +398,11 @@ class HoldemBot:
         if facing:
             opp_ranks.sort(key=lambda x: x[0], reverse=True)
             total_w = sum(w for _, w in opp_ranks)
-            aggr_factor = clip(self.aggr(opp_name) / 0.32, 0.45, 2.2)
-            raise_shrink = 0.55 ** max(0, self.raises_this_street - 1)
-            beta = clip(0.42 * aggr_factor * raise_shrink / (1.0 + 0.45 * min(bet_ratio, 3.0)), 0.06, 0.75)
-            bluff_w = clip(0.14 * aggr_factor * raise_shrink, 0.02, 0.32)
+            # OpenPoker bots strongly under-bluff big river bets and especially river raises
+            aggr_factor = clip(self.aggr(opp_name) / 0.34, 0.40, 2.0)
+            raise_shrink = 0.42 ** max(0, self.raises_this_street - 1)
+            beta = clip(0.36 * aggr_factor * raise_shrink / (1.0 + 0.55 * min(bet_ratio, 3.0)), 0.05, 0.68)
+            bluff_w = clip(0.075 * aggr_factor * raise_shrink, 0.015, 0.22)
 
             cum = 0.0
             narrowed = []
@@ -546,11 +572,18 @@ class HoldemBot:
             raiser = self.pre_raiser or opp_names[0]
             raiser_pfr = self.pfr(raiser)
             pot_odds = to_call / max(1, pot + to_call)
+            to_call_bb = to_call / max(1, bb)
 
-            threebet_thresh = clip(0.085 * (raiser_pfr / 0.18), 0.045, 0.15)
-            if pc < threebet_thresh and top_bet < 15 * bb:
-                return make_raise(int(top_bet * 3.0))
-            if pc < 0.025:  # AA, KK, QQ, AKs
+            # 3-bet / 4-bet: tighter on 4-bets (pre_raises >= 2) so we don't 4-bet AJo to 30 BB!
+            if self.pre_raises <= 1:
+                threebet_thresh = clip(0.08 * (raiser_pfr / 0.18), 0.04, 0.14)
+            else:
+                threebet_thresh = 0.032  # Only 4-bet AA, KK, QQ, AKs, AKo
+            if pc < threebet_thresh and top_bet < 18 * bb:
+                return make_raise(int(min(top_bet * 3.0, my_bet + 120 * bb)))
+            if pc < 0.005:  # Pocket Aces: always go for stacks
+                return make_raise(my_bet + my_stack)
+            if pc < 0.020 and to_call_bb <= 250.0:  # KK, QQ, AKs up to 250 BB
                 return make_raise(my_bet + my_stack)
 
             # Deep-stack implied-odds set-mining & suited connectors (when >= 50 BB deep vs <= 3.5 BB open)
@@ -558,12 +591,18 @@ class HoldemBot:
                 if is_pair_or_suited_connector(hole_cards[0], hole_cards[1]) and pc < 0.45:
                     return ("call", None)
 
+            # Calling huge (> 350 BB) preflop shoves: only AA, or KK vs loose-aggressive raiser
+            if to_call_bb > 350.0:
+                if pc < 0.005 or (pc < 0.010 and raiser_pfr > 0.24):
+                    return ("call", None)
+                return passive()
+
             defend_thresh = clip(0.32 * (raiser_pfr / 0.18) - 0.35 * pot_odds, 0.06, 0.40)
             if to_call <= 3.0 * bb and pc < defend_thresh:
                 return ("call", None)
-            if to_call <= 8.0 * bb and pc < 0.14:
+            if to_call <= 10.0 * bb and pc < 0.12:
                 return ("call", None)
-            if pc < 0.055:
+            if pc < 0.040 and to_call_bb <= 180.0:
                 return ("call", None)
             return passive()
 
@@ -582,7 +621,7 @@ class HoldemBot:
 
         avg_fold = sum(self.fold_to_bet(n) for n in opp_names) / n_opp
         avg_aggr = sum(self.aggr(n) for n in opp_names) / n_opp
-        hero_cat = eval_7([parse_card(c) for c in hole_cards + board])[0]
+        hero_cat = effective_category(hole_cards, board)
 
         b_cards = [parse_card(c) for c in board]
         suit_cnts = Counter(s for _, s in b_cards)
@@ -595,24 +634,24 @@ class HoldemBot:
                 return passive()
 
             if hero_cat <= 1:
-                if to_call_bb > 100.0:
+                if to_call_bb > 80.0:
                     return passive()
-                if self.postflop_opp_raises >= 1 and to_call_bb > 45.0 and eq < 0.84:
+                if (self.postflop_opp_raises >= 1 or self.raises_this_street >= 2) and to_call_bb > 35.0 and eq < 0.84:
                     return passive()
             elif hero_cat == 2:
-                if self.postflop_opp_raises >= 2 and to_call_bb > 120.0:
+                if self.postflop_opp_raises >= 2 and to_call_bb > 110.0:
                     return passive()
-                if flush_board and self.raises_this_street >= 2 and to_call_bb > 60.0:
+                if flush_board and self.raises_this_street >= 2 and to_call_bb > 55.0:
                     return passive()
             elif hero_cat == 3:
-                if flush_board and self.postflop_opp_raises >= 2 and to_call_bb > 150.0:
+                if flush_board and self.postflop_opp_raises >= 2 and to_call_bb > 140.0:
                     return passive()
 
             if len(board) == 5 and n_opp == 1:
                 adj_eq = eq
             else:
                 lean = clip(1.3 - 1.4 * avg_aggr, 0.4, 1.25)
-                raise_pen = 0.40 * max(self.postflop_opp_raises, max(0, self.raises_this_street - 1))
+                raise_pen = 0.42 * max(self.postflop_opp_raises, max(0, self.raises_this_street - 1))
                 adj_eq = eq ** (1.0 + (0.28 * lean + raise_pen) * min(bet_ratio, 2.5))
             pot_odds = to_call / max(1, pot + to_call)
 
@@ -624,11 +663,14 @@ class HoldemBot:
                 raise_mult = 1.05 if (hero_cat >= 3 and avg_fold < 0.40) else 0.75
                 return make_raise(my_bet + to_call + int(raise_mult * (pot + to_call)))
 
-            if adj_eq > pot_odds + 0.025:
+            # Extra margin on big river calls (> 15 BB): OpenPoker bots under-bluff rivers
+            call_margin = 0.065 if (len(board) == 5 and to_call_bb > 15.0) else 0.025
+            if adj_eq > pot_odds + call_margin:
                 return ("call", None)
             return passive()
 
-        if self.opp_raised_last_street and hero_cat < 4 and eq < 0.74:
+        # Never donk-bet into an opponent who raised us on the previous street unless we have a real monster (straight+)
+        if self.opp_raised_last_street and hero_cat < 4:
             return passive()
 
         value_thresh = 0.56 + clip((avg_fold - 0.45) * 0.16, -0.07, 0.06)
