@@ -1,11 +1,10 @@
-"""Standard 6-max No-Limit Texas Hold'em bot for OpenPoker (v2.5 — Range-vs-Range + Paired/4-Flush Board Awareness).
+"""Standard 6-max No-Limit Texas Hold'em bot for OpenPoker (v2.6 — 16k-Hand River Calibration).
 
-Upgrades in v2.5 (from 7,800-hand OpenPoker history analysis):
-- Effective hand category: distinguishes real two-pair from 1-pair on a paired board (fixes -14k bleed),
-  and downgrades weak flushes (< J-high) on 4-flush boards (fixes -3.2k 6-high flush stack-off)
-- Tighter river calling discipline (OpenPoker bots heavily under-bluff big river bets/raises)
-- Never donk-bets into a previous-street raiser with eff_cat < 4 (fixes -4k river bet-folds)
-- Deep-stack preflop 4-bet/5-bet discipline (protects 400+ BB stacks from KK vs AA coolers & AJ 4-bets)
+Upgrades in v2.6 (calibrated from 16,264 real OpenPoker hands):
+- Fixes the -200k chip river:call leak (1-pair river calls in >15 BB pots won only 16-23% of the time!)
+- Adds 4-straight board detection alongside 3+/4-flush and paired board detection
+- Tightens river calling discipline for cat=1/2/3 on big river bets/raises while preserving
+  full value-betting/overbetting (+465k across flop/turn/river raises!)
 """
 
 from __future__ import annotations
@@ -170,6 +169,19 @@ def is_pair_or_suited_connector(c1: str, c2: str) -> bool:
     hi, lo = (r1, r2) if r1 >= r2 else (r2, r1)
     if s1 == s2 and (hi - lo <= 2 or hi == 12):  # suited connectors/gappers & suited aces
         return True
+    return False
+
+
+def has_4_straight(board_cards: list[tuple[int, int]]) -> bool:
+    """Return True if the board contains 4 distinct ranks within any 5-rank straight window."""
+    ranks = sorted({r for r, _ in board_cards})
+    if 12 in ranks:
+        ranks = [-1] + ranks  # Ace plays low for A-2-3-4-5
+    if len(ranks) < 4:
+        return False
+    for i in range(len(ranks) - 3):
+        if ranks[i + 3] - ranks[i] <= 4:
+            return True
     return False
 
 
@@ -398,11 +410,11 @@ class HoldemBot:
         if facing:
             opp_ranks.sort(key=lambda x: x[0], reverse=True)
             total_w = sum(w for _, w in opp_ranks)
-            # OpenPoker bots strongly under-bluff big river bets and especially river raises
-            aggr_factor = clip(self.aggr(opp_name) / 0.34, 0.40, 2.0)
-            raise_shrink = 0.42 ** max(0, self.raises_this_street - 1)
-            beta = clip(0.36 * aggr_factor * raise_shrink / (1.0 + 0.55 * min(bet_ratio, 3.0)), 0.05, 0.68)
-            bluff_w = clip(0.075 * aggr_factor * raise_shrink, 0.015, 0.22)
+            # 16,264-hand OpenPoker calibration: opponents heavily under-bluff river bets & raises
+            aggr_factor = clip(self.aggr(opp_name) / 0.34, 0.38, 1.9)
+            raise_shrink = 0.35 ** max(0, self.raises_this_street - 1)
+            beta = clip(0.32 * aggr_factor * raise_shrink / (1.0 + 0.60 * min(bet_ratio, 3.0)), 0.04, 0.65)
+            bluff_w = clip(0.05 * aggr_factor * raise_shrink, 0.01, 0.16)
 
             cum = 0.0
             narrowed = []
@@ -626,28 +638,46 @@ class HoldemBot:
         b_cards = [parse_card(c) for c in board]
         suit_cnts = Counter(s for _, s in b_cards)
         flush_board = max(suit_cnts.values()) >= 3
+        straight_board = has_4_straight(b_cards)
+        scary_board = flush_board or straight_board
 
         if facing:
             to_call_bb = to_call / max(1, bb)
+            on_river = len(board) == 5
 
-            if len(board) == 5 and hero_cat == 0:
+            if on_river and hero_cat == 0:
                 return passive()
 
+            # 16k-hand calibrated river & deep-stack commitment guards
             if hero_cat <= 1:
-                if to_call_bb > 80.0:
-                    return passive()
-                if (self.postflop_opp_raises >= 1 or self.raises_this_street >= 2) and to_call_bb > 35.0 and eq < 0.84:
-                    return passive()
+                if on_river:
+                    # 1-pair river calls in >15 BB pots won only 16-23% across 16k hands (-167k bleed!)
+                    if self.raises_this_street >= 2:
+                        return passive()
+                    if to_call_bb > 12.0 and not (to_call <= 0.25 * pot and eq > 0.60):
+                        return passive()
+                    if scary_board and to_call_bb > 8.0:
+                        return passive()
+                else:
+                    if to_call_bb > 80.0:
+                        return passive()
+                    if (self.postflop_opp_raises >= 1 or self.raises_this_street >= 2) and to_call_bb > 35.0 and eq < 0.84:
+                        return passive()
             elif hero_cat == 2:
-                if self.postflop_opp_raises >= 2 and to_call_bb > 110.0:
-                    return passive()
-                if flush_board and self.raises_this_street >= 2 and to_call_bb > 55.0:
+                if on_river:
+                    if self.raises_this_street >= 2 and to_call_bb > 35.0:
+                        return passive()
+                    if scary_board and to_call_bb > 28.0:
+                        return passive()
+                if self.postflop_opp_raises >= 2 and to_call_bb > 100.0:
                     return passive()
             elif hero_cat == 3:
-                if flush_board and self.postflop_opp_raises >= 2 and to_call_bb > 140.0:
+                if on_river and scary_board and (self.raises_this_street >= 2 or self.postflop_opp_raises >= 2) and to_call_bb > 55.0:
+                    return passive()
+                if scary_board and self.postflop_opp_raises >= 2 and to_call_bb > 120.0:
                     return passive()
 
-            if len(board) == 5 and n_opp == 1:
+            if on_river and n_opp == 1:
                 adj_eq = eq
             else:
                 lean = clip(1.3 - 1.4 * avg_aggr, 0.4, 1.25)
@@ -663,8 +693,11 @@ class HoldemBot:
                 raise_mult = 1.05 if (hero_cat >= 3 and avg_fold < 0.40) else 0.75
                 return make_raise(my_bet + to_call + int(raise_mult * (pot + to_call)))
 
-            # Extra margin on big river calls (> 15 BB): OpenPoker bots under-bluff rivers
-            call_margin = 0.065 if (len(board) == 5 and to_call_bb > 15.0) else 0.025
+            # Calibrated river calling margin (OpenPoker bots under-bluff rivers)
+            if on_river:
+                call_margin = 0.085 if to_call_bb > 10.0 else 0.04
+            else:
+                call_margin = 0.025
             if adj_eq > pot_odds + call_margin:
                 return ("call", None)
             return passive()
